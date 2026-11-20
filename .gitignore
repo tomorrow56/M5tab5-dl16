@@ -1,0 +1,13 @@
+# ESP-IDF build artifacts
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+
+# Host test build artifacts
+protocol/test/test_protocol
+*.o
+
+# Misc
+__pycache__/
+.DS_Store

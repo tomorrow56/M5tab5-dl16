@@ -1,0 +1,30 @@
+# Tab5 (ESP32-P4) configuration, based on the m5stack_tab5 BSP
+# example settings (esp-bsp examples/display, sdkconfig.bsp.m5stack_tab5).
+
+CONFIG_IDF_TARGET="esp32p4"
+
+# Tab5 has 16 MB flash (the BSP example's 4 MB setting is not used).
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+# Tab5 silicon is pre-v3 ESP32-P4.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+
+# PSRAM: 32 MB, 200 MHz (requires the experimental-features switch on
+# IDF v5.4, exactly as in the BSP example).
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_IDF_EXPERIMENTAL_FEATURES=y
+
+# The BSP pulls in esp_lvgl_port/LVGL as public dependencies; skip the
+# external lv_conf.h.
+CONFIG_LV_CONF_SKIP=y
+
+# Fonts used by the waveform UI (14 is the LVGL default font size and
+# is already enabled; the bars/readouts use 16 and 20).
+CONFIG_LV_FONT_MONTSERRAT_16=y
+CONFIG_LV_FONT_MONTSERRAT_20=y
+
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y

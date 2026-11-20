@@ -1,0 +1,9 @@
+dependencies:
+  # M5Stack Tab5 board support package (display/touch/power/USB host
+  # start helper). Resolved version is recorded in dependencies.lock.
+  espressif/m5stack_tab5:
+    version: "~1.3.3"
+  # USB host stack for ESP32-P4 (the BSP also depends on this
+  # publicly; declared here so the resolution is explicit).
+  espressif/usb:
+    version: "^1.0.0"
