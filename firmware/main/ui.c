@@ -21,6 +21,7 @@
 #include "capture_store.h"
 #include "uart_decode.h"
 #include "i2c_decode.h"
+#include "spi_decode.h"
 
 static const char *TAG = "ui";
 
@@ -593,6 +594,132 @@ static void i2c_btn_cb(lv_event_t *event)
     lv_obj_send_event(sda, LV_EVENT_VALUE_CHANGED, NULL);
 }
 
+static void spi_refresh_cb(lv_event_t *event)
+{
+    lv_obj_t *content = lv_event_get_user_data(event);
+    lv_obj_t *settings = lv_obj_get_child(content, 0);
+    lv_obj_t *result = lv_obj_get_child(content, 1);
+    uint32_t selected[8];
+    for (int i = 0; i < 8; ++i) {
+        lv_obj_t *field = lv_obj_get_child(settings, i);
+        selected[i] = lv_dropdown_get_selected(lv_obj_get_child(field, 1));
+    }
+    for (int i = 0; i < 4; ++i) {
+        for (int j = i + 1; j < 4; ++j) {
+            if (selected[i] == selected[j]) {
+                lv_label_set_text(result, "Select four different channels.");
+                return;
+            }
+        }
+    }
+    const spi_config_t config = {
+        .mode = (uint8_t)selected[4],
+        .word_bits = selected[5] == 0 ? 8 : 16,
+        .lsb_first = selected[6] != 0,
+        .cs_active_high = selected[7] != 0,
+    };
+    enum { SPI_PREVIEW_LIMIT = 48 };
+    spi_frame_t frames[SPI_PREVIEW_LIMIT + 1];
+    size_t count = 0;
+    uint32_t rate = 0;
+    capture_store_t *store = capture_store_lock();
+    if (store != NULL) {
+        if (store->valid && store->samples != 0) {
+            uint32_t samples = store->samples;
+            rate = store->rate_mhz * 1000000u;
+            for (int i = 0; i < 4; ++i) {
+                if (store->chan_bytes[selected[i]] < (samples + 7u) / 8u) {
+                    samples = (uint32_t)(store->chan_bytes[selected[i]] * 8u);
+                }
+            }
+            count = spi_decode(store->chan[selected[0]],
+                               store->chan[selected[1]],
+                               store->chan[selected[2]],
+                               store->chan[selected[3]], samples, &config,
+                               frames, SPI_PREVIEW_LIMIT + 1);
+        }
+        capture_store_unlock();
+    }
+    if (rate == 0 || count == 0) {
+        lv_label_set_text(result, rate == 0 ? "Capture a waveform first." :
+                          "No complete SPI words. Check channels/mode/CS.");
+        return;
+    }
+    const size_t capacity = 3600;
+    char *text = lv_malloc(capacity);
+    if (text == NULL) {
+        lv_label_set_text(result, "Not enough memory for SPI preview.");
+        return;
+    }
+    size_t used = (size_t)snprintf(text, capacity,
+        "Time of first sampling edge    MOSI    MISO\n");
+    for (size_t i = 0; i < count && i < SPI_PREVIEW_LIMIT; ++i) {
+        char time[24];
+        fmt_time(time, sizeof(time), (double)frames[i].start_sample / rate);
+        const int written = snprintf(text + used, capacity - used,
+            "%s    %0*" PRIX32 "    %0*" PRIX32 "\n", time,
+            config.word_bits / 4, frames[i].mosi,
+            config.word_bits / 4, frames[i].miso);
+        if (written < 0 || (size_t)written >= capacity - used) {
+            break;
+        }
+        used += (size_t)written;
+    }
+    if (count > SPI_PREVIEW_LIMIT) {
+        snprintf(text + used, capacity - used,
+                 "Showing first %d words.", SPI_PREVIEW_LIMIT);
+    }
+    lv_label_set_text(result, text);
+    lv_free(text);
+}
+
+static void spi_btn_cb(lv_event_t *event)
+{
+    (void)event;
+    lv_obj_t *dialog = lv_msgbox_create(NULL);
+    lv_obj_set_size(dialog, 740, 620);
+    lv_msgbox_add_title(dialog, "SPI Decoder");
+    lv_msgbox_add_close_button(dialog);
+    lv_obj_t *content = lv_msgbox_get_content(dialog);
+    lv_obj_t *settings = lv_obj_create(content);
+    lv_obj_set_size(settings, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(settings, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_all(settings, 4, 0);
+    static const char *const names[] = {
+        "Clock", "MOSI", "MISO", "CS", "Mode", "Word bits",
+        "Bit order", "CS active",
+    };
+    lv_obj_t *dropdowns[8];
+    for (int i = 0; i < 8; ++i) {
+        lv_obj_t *field = lv_obj_create(settings);
+        lv_obj_set_size(field, 150, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_all(field, 4, 0);
+        lv_obj_set_flex_flow(field, LV_FLEX_FLOW_COLUMN);
+        lv_label_set_text(lv_label_create(field), names[i]);
+        dropdowns[i] = lv_dropdown_create(field);
+        lv_obj_set_width(dropdowns[i], LV_PCT(100));
+        const char *options = CHANNEL_OPTIONS;
+        if (i == 4) {
+            options = "0 (0,0)\n1 (0,1)\n2 (1,0)\n3 (1,1)";
+        } else if (i == 5) {
+            options = "8\n16";
+        } else if (i == 6) {
+            options = "MSB first\nLSB first";
+        } else if (i == 7) {
+            options = "Low\nHigh";
+        }
+        lv_dropdown_set_options_static(dropdowns[i], options);
+        if (i < 4) {
+            lv_dropdown_set_selected(dropdowns[i],
+                                     (s_sel_ch + i) % ATK_CHANNELS);
+        }
+        lv_obj_add_event_cb(dropdowns[i], spi_refresh_cb,
+                            LV_EVENT_VALUE_CHANGED, content);
+    }
+    lv_msgbox_add_text(dialog, "");
+    lv_obj_send_event(dropdowns[0], LV_EVENT_VALUE_CHANGED, NULL);
+}
+
 static void run_btn_cb(lv_event_t *e)
 {
     (void)e;
@@ -1011,10 +1138,11 @@ void ui_init(lv_display_t *disp)
                         (void *)(intptr_t)1);
     lv_obj_add_event_cb(plus, thr_btn_cb, LV_EVENT_LONG_PRESSED_REPEAT,
                         (void *)(intptr_t)1);
-    make_label(ctl, "Tap CH to measure · Hold to hide",
+    make_label(ctl, "Tap CH / Hold: hide",
                742, 21, &lv_font_montserrat_14, 0x78909C);
-    make_button(ctl, "UART", SCREEN_W - 202, 11, 88, 36, uart_btn_cb, NULL);
-    make_button(ctl, "I2C", SCREEN_W - 104, 11, 94, 36, i2c_btn_cb, NULL);
+    make_button(ctl, "UART", SCREEN_W - 270, 11, 78, 36, uart_btn_cb, NULL);
+    make_button(ctl, "I2C", SCREEN_W - 182, 11, 78, 36, i2c_btn_cb, NULL);
+    make_button(ctl, "SPI", SCREEN_W - 94, 11, 84, 36, spi_btn_cb, NULL);
 
     /* Channel labels (gutter). */
     for (int i = 0; i < ATK_CHANNELS; i++) {

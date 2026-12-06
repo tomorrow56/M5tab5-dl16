@@ -1,4 +1,4 @@
-# Tab5 × DL16 firmware (Phase 4)
+# Tab5 × DL16 firmware (Phase 7)
 
 ESP-IDF project for the M5Stack Tab5 (ESP32-P4): USB host driver for
 the ALIENTEK DL16, an LVGL waveform UI, cursor/measurement readouts,
@@ -46,3 +46,40 @@ idf.py build                # produces build/tab5_dl16.bin
   directly; capture directory and channel names also stay 8.3-safe.
 - Saving runs in a background task; Run/Self-test/Save are disabled
   while a save is in progress.
+
+## Protocol decoders
+
+- **UART** decodes the selected channel as idle-high 8N1 with automatic
+  estimation from common baud rates; at least four samples/bit are required.
+- **I2C** allows SDA/SCL channel selection and displays START, repeated
+  START, address/direction, data, ACK/NACK and STOP events.
+- **SPI** allows Clock/MOSI/MISO/CS channel selection, Mode 0–3
+  (CPOL, CPHA), 8/16-bit words, MSB/LSB first and active-low/high CS.
+  It displays the first 48 complete words with MOSI/MISO hex values and
+  timestamps of their first sampling edges. Choose four distinct channels.
+- The SPI C API supports 1–32-bit words, an optional CS pointer (always
+  selected), and a NULL MOSI or MISO pointer for a single data direction.
+  All non-NULL channels must contain at least `ceil(samples / 8)` bytes,
+  bit-packed LSB-first. UI decoding is bounded to the shortest channel.
+- SPI drops incomplete words on CS deassertion and at capture end.
+  A clock edge coincident with CS assertion is ignored because its order
+  cannot be established. If capture begins with CS active, word alignment
+  assumes the next sampling edge begins a word; capture before CS assertion
+  for reliable framing. Use a sample rate well above the SPI clock and
+  capture stable data around sampling edges.
+- UART/I2C synthetic tests passed during Phase 5/6 review. SPI synthetic
+  tests cover all four modes, both bit orders and CS polarities, 1–32-bit
+  words, consecutive words, CS resets, truncation and output limits.
+  Real-bus decoding and official `.atkdl` reference comparison remain
+  unverified for all three decoders.
+- Phase 7 firmware was flashed to the Tab5 with flash hash verification;
+  the user confirmed SPI button operation on hardware on 2026-12-06.
+
+Run the SPI host regression from the repository root:
+
+```sh
+cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+  -Ifirmware/main protocol/test/test_spi.c firmware/main/spi_decode.c \
+  -o /tmp/tab5-test-spi
+/tmp/tab5-test-spi
+```
