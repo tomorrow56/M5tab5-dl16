@@ -128,6 +128,20 @@ static void test_param_setting(void)
                                    atk_rate_index(200) == 10 &&
                                    atk_rate_index(3) == -1);
     }
+    {
+        int thresholds_ok = 1;
+        for (int tenths = -50; tenths <= 50; ++tenths) {
+            atk_config_t cfg = {10, 400000, 0, tenths / 10.0, true, true};
+            const unsigned expected = tenths < 0 ?
+                                      (unsigned)(-tenths) | 0x80u :
+                                      (unsigned)tenths;
+            if (atk_build_param_setting(out, &cfg) != ATK_PARAM_SETTING_LEN ||
+                    out[1] != expected) {
+                thresholds_ok = 0;
+            }
+        }
+        check("all 101 UI threshold values encode in 0.1V steps", thresholds_ok);
+    }
 }
 
 static void test_framed(void)

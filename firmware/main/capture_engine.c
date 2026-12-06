@@ -9,6 +9,7 @@
 
 #include <inttypes.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -28,6 +29,8 @@
 static const char *TAG = "cap_engine";
 
 #define CAPTURE_BASE_TIMEOUT_MS 30000u
+#define DRAIN_TIMEOUT_MS 1000u
+#define READ_POLL_MS 100u
 #define ENGINE_STACK 12288
 
 /* ---------------- PSRAM allocator for the protocol layer -------- */
@@ -64,7 +67,7 @@ static capture_state_t s_state = CAP_STATE_IDLE;
 static char s_status[160] = "Starting up";
 static capture_request_t s_pending;
 static bool s_pending_valid;
-static volatile bool s_stop_requested;
+static atomic_bool s_stop_requested;
 static TaskHandle_t s_task;
 
 static void set_state(capture_state_t st, const char *fmt, ...)
@@ -85,13 +88,45 @@ static void set_state(capture_state_t st, const char *fmt, ...)
 
 /* Read and discard records until the link is quiet for one timeout
  * window (or the device disappears). */
-static void drain_records(uint32_t quiet_ms)
+static esp_err_t drain_records(uint32_t quiet_ms)
 {
     static uint8_t buf[DL16_USB_RECORD_SIZE];
-    size_t n = 0;
-    while (dl16_usb_read(buf, sizeof(buf), &n, quiet_ms) == ESP_OK) {
+    const int64_t deadline = esp_timer_get_time() + DRAIN_TIMEOUT_MS * 1000;
+    while (!s_stop_requested) {
+        const int64_t remaining = deadline - esp_timer_get_time();
+        if (remaining < 1000) {
+            return ESP_ERR_TIMEOUT;
+        }
+        uint32_t wait_ms = (uint32_t)(remaining / 1000);
+        if (wait_ms > quiet_ms) {
+            wait_ms = quiet_ms;
+        }
+        size_t n = 0;
+        const esp_err_t err = dl16_usb_read(buf, sizeof(buf), &n, wait_ms);
+        if (err == ESP_ERR_TIMEOUT) {
+            return wait_ms == quiet_ms ? ESP_OK : ESP_ERR_TIMEOUT;
+        }
+        if (err != ESP_OK) {
+            return err;
+        }
         ESP_LOGD(TAG, "drained %u bytes", (unsigned)n);
     }
+    return ESP_ERR_INVALID_STATE;
+}
+
+static bool drain_ready(uint32_t quiet_ms)
+{
+    const esp_err_t err = drain_records(quiet_ms);
+    if (s_stop_requested) {
+        set_state(CAP_STATE_DONE, "Stopped before capture");
+        return false;
+    }
+    if (err != ESP_OK) {
+        set_state(CAP_STATE_ERROR, "USB drain failed (%s); reconnect DL16",
+                  esp_err_to_name(err));
+        return false;
+    }
+    return true;
 }
 
 static bool send_framed(uint8_t *cmd, uint8_t code, const uint8_t *data,
@@ -140,13 +175,15 @@ static void run_capture(const capture_request_t *req_in)
         req.depth = CAP_SELFTEST_DEPTH;
         req.threshold_v = 1.6;
     }
-    s_stop_requested = false;
+    if (s_stop_requested) {
+        set_state(CAP_STATE_DONE, "Stopped before capture");
+        return;
+    }
 
     ESP_LOGI(TAG, "%s: %u MHz, depth %u, threshold %.1f V, Buffer+RLE",
              req.selftest ? "self-test" : "capture", (unsigned)req.rate_mhz,
              (unsigned)req.depth, req.threshold_v);
-    set_state(CAP_STATE_RUNNING,
-              req.selftest ? "Self-test: capturing..." : "Capturing...");
+    set_state(CAP_STATE_RUNNING, "Waking DL16...");
 
     /* 1. Wake the FPGA (raw 0x87, state 1), then drain. */
     size_t raw_len = atk_build_wake(cmd);
@@ -155,12 +192,17 @@ static void run_capture(const capture_request_t *req_in)
         set_state(CAP_STATE_ERROR, "Wake failed (%s)", esp_err_to_name(err));
         return;
     }
-    drain_records(150);
+    set_state(CAP_STATE_RUNNING, "Draining USB before capture...");
+    if (!drain_ready(150)) {
+        return;
+    }
 
     /* 2. Self-test only: start PWM0 as the known signal source. */
     if (req.selftest) {
         send_pwm(cmd, 0, true, CAP_SELFTEST_PWM_HZ, 50.0);
-        drain_records(50);
+        if (!drain_ready(50)) {
+            goto stop_pwm;
+        }
     }
 
     /* 3. Configure (0x11) and start (0x12, immediate). */
@@ -188,11 +230,14 @@ static void run_capture(const capture_request_t *req_in)
                   (unsigned)req.rate_mhz);
         goto cleanup;
     }
+    set_state(CAP_STATE_RUNNING, "Configuring DL16...");
     if (!send_framed(cmd, ATK_CMD_PARAM_SETTING, param_data, param_len)) {
         set_state(CAP_STATE_ERROR, "Config write failed");
         goto cleanup;
     }
-    drain_records(50);
+    if (!drain_ready(50)) {
+        goto cleanup;
+    }
 
     atk_trig_type_t types[ATK_CHANNELS];
     for (int i = 0; i < ATK_CHANNELS; i++) {
@@ -210,6 +255,8 @@ static void run_capture(const capture_request_t *req_in)
      * requested, or we time out. The device keeps emitting garbage
      * past the requested depth, so stop as soon as the depth is
      * satisfied (DESIGN.md section 6). */
+    set_state(CAP_STATE_RUNNING,
+              req.selftest ? "Self-test: capturing..." : "Capturing...");
     const size_t want_bytes = req.depth / 8;
     uint32_t timeout_ms = CAPTURE_BASE_TIMEOUT_MS + req.depth / 1000u;
     if (timeout_ms > 180000u) {
@@ -223,7 +270,7 @@ static void run_capture(const capture_request_t *req_in)
             break;
         }
         size_t n = 0;
-        err = dl16_usb_read(record, sizeof(record), &n, 2000);
+        err = dl16_usb_read(record, sizeof(record), &n, READ_POLL_MS);
         if (err == ESP_ERR_TIMEOUT) {
             if (rx->cap.complete) {
                 break;
@@ -236,6 +283,11 @@ static void run_capture(const capture_request_t *req_in)
             break;
         }
         atk_rx_feed_record(rx, record, n);
+        if (rx->cap.complete && rx->cap.data_frames == 0) {
+            ESP_LOGW(TAG, "Ignoring completion before capture data");
+            rx->cap.complete = false;
+            continue;
+        }
         if (rx->cap.complete) {
             break;
         }
@@ -250,10 +302,9 @@ static void run_capture(const capture_request_t *req_in)
             break;
         }
     }
-    if (s_stop_requested || (!depth_reached && !rx->cap.complete)) {
-        size_t frame_len = atk_build_stop(cmd, sizeof(cmd));
-        (void)dl16_usb_write(cmd, frame_len, 2000);
-    }
+    set_state(CAP_STATE_RUNNING, "Stopping DL16...");
+    size_t frame_len = atk_build_stop(cmd, sizeof(cmd));
+    const esp_err_t stop_err = dl16_usb_write(cmd, frame_len, 2000);
 
     ESP_LOGI(TAG,
              "capture done: frames=%" PRIu32 " (data=%" PRIu32
@@ -269,7 +320,12 @@ static void run_capture(const capture_request_t *req_in)
     capture_store_publish(&rx->cap, req.rate_mhz, req.depth,
                           req.threshold_v, req.selftest);
 
-    if (read_error) {
+    if (stop_err != ESP_OK) {
+        set_state(CAP_STATE_ERROR, "USB stop failed (%s); reconnect DL16",
+                  esp_err_to_name(stop_err));
+    } else if (s_stop_requested) {
+        set_state(CAP_STATE_DONE, "Stopped: partial capture shown");
+    } else if (read_error) {
         set_state(CAP_STATE_ERROR, "Read error during capture");
     } else if (req.selftest) {
         /* Validate CH0 against the known PWM signal. */
@@ -291,12 +347,10 @@ static void run_capture(const capture_request_t *req_in)
                       "Self-test PASS: CH0 %.1f Hz, duty %.1f%%", freq, duty);
         } else {
             set_state(CAP_STATE_DONE,
-                      "Self-test FAIL: CH0 %.1f Hz, duty %.1f%% "
+                      "Self-test FAIL: %u samples, CH0 %.1f Hz, duty %.1f%% "
                       "(check PWM0 -> CH0 jumper)",
-                      freq, duty);
+                      (unsigned)samples, freq, duty);
         }
-    } else if (s_stop_requested) {
-        set_state(CAP_STATE_DONE, "Stopped: partial capture shown");
     } else if (depth_reached || rx->cap.complete) {
         set_state(CAP_STATE_DONE, "Done: %u samples @ %u MHz",
                   (unsigned)req.depth, (unsigned)req.rate_mhz);
@@ -363,23 +417,20 @@ bool capture_engine_connected(void)
 
 esp_err_t capture_engine_start(const capture_request_t *req)
 {
-    if (req == NULL || s_task == NULL) {
+    if (req == NULL || s_task == NULL || !dl16_usb_connected()) {
         return ESP_ERR_INVALID_STATE;
     }
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     bool busy = (s_state == CAP_STATE_RUNNING) || s_pending_valid;
     if (!busy) {
+        s_stop_requested = false;
         s_pending = *req;
         s_pending_valid = true;
+        s_state = CAP_STATE_RUNNING;
+        snprintf(s_status, sizeof(s_status), "Capture queued...");
     }
     xSemaphoreGive(s_mutex);
     if (busy) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (!dl16_usb_connected()) {
-        xSemaphoreTake(s_mutex, portMAX_DELAY);
-        s_pending_valid = false;
-        xSemaphoreGive(s_mutex);
         return ESP_ERR_INVALID_STATE;
     }
     xTaskNotifyGive(s_task);

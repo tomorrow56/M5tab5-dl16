@@ -20,6 +20,7 @@ CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 # The BSP pulls in esp_lvgl_port/LVGL as public dependencies; skip the
 # external lv_conf.h.
 CONFIG_LV_CONF_SKIP=y
+CONFIG_LV_USE_CLIB_SPRINTF=y
 
 # Fonts used by the waveform UI (14 is the LVGL default font size and
 # is already enabled; the bars/readouts use 16 and 20).

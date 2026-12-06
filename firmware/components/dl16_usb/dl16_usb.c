@@ -59,6 +59,7 @@ typedef struct {
     SemaphoreHandle_t out_mutex;
     SemaphoreHandle_t out_done;
     usb_transfer_t *out_xfer;
+    bool out_pending;
     usb_transfer_t *in_xfers[DL16_NUM_IN_XFERS];
     bool started;
 } dl16_ctx_t;
@@ -173,8 +174,13 @@ static void submit_in_xfer(usb_transfer_t *t)
     }
 }
 
+static void handle_dev_gone(usb_device_handle_t dev_hdl);
+
 static void handle_new_dev(uint8_t address)
 {
+    if (s_ctx.dev != NULL && !s_ctx.ready) {
+        handle_dev_gone(s_ctx.dev);
+    }
     usb_device_handle_t dev = NULL;
     esp_err_t err = usb_host_device_open(s_ctx.client, address, &dev);
     if (err != ESP_OK) {
@@ -265,13 +271,23 @@ static void handle_dev_gone(usb_device_handle_t dev_hdl)
     }
 
     /* Free the OUT transfer once no write is in flight. */
-    if (xSemaphoreTake(s_ctx.out_mutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
-        if (s_ctx.out_xfer != NULL) {
-            usb_host_transfer_free(s_ctx.out_xfer);
-            s_ctx.out_xfer = NULL;
-        }
-        xSemaphoreGive(s_ctx.out_mutex);
+    if (xSemaphoreTake(s_ctx.out_mutex, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        ESP_LOGW(TAG, "OUT cleanup deferred: writer still active");
+        return;
     }
+    if (s_ctx.out_pending) {
+        if (xSemaphoreTake(s_ctx.out_done, pdMS_TO_TICKS(2000)) != pdTRUE) {
+            ESP_LOGW(TAG, "OUT cleanup deferred: cancellation still pending");
+            xSemaphoreGive(s_ctx.out_mutex);
+            return;
+        }
+        s_ctx.out_pending = false;
+    }
+    if (s_ctx.out_xfer != NULL) {
+        usb_host_transfer_free(s_ctx.out_xfer);
+        s_ctx.out_xfer = NULL;
+    }
+    xSemaphoreGive(s_ctx.out_mutex);
 
     for (int i = 0; i < DL16_NUM_IN_XFERS; i++) {
         s_ctx.in_xfers[i] = NULL;
@@ -394,6 +410,13 @@ esp_err_t dl16_usb_write(const uint8_t *data, size_t len,
         goto out;
     }
 
+    if (s_ctx.out_pending) {
+        if (xSemaphoreTake(s_ctx.out_done, 0) != pdTRUE) {
+            ret = ESP_ERR_TIMEOUT;
+            goto out;
+        }
+        s_ctx.out_pending = false;
+    }
     usb_transfer_t *t = s_ctx.out_xfer;
     memcpy(t->data_buffer, data, len);
     t->device_handle = s_ctx.dev;
@@ -412,34 +435,25 @@ esp_err_t dl16_usb_write(const uint8_t *data, size_t len,
         goto out;
     }
 
-    /* Wait for completion in slices so a disconnect (which completes
-     * the transfer as cancelled) also wakes us up. A wedged transfer
-     * cannot be cancelled through the usb_host API, so on timeout we
-     * keep waiting for the inevitable completion but report
-     * ESP_ERR_TIMEOUT. */
-    uint32_t waited = 0;
-    bool timed_out = false;
-    while (1) {
-        if (xSemaphoreTake(s_ctx.out_done, pdMS_TO_TICKS(100)) == pdTRUE) {
-            break;
-        }
-        waited += 100;
-        if (waited >= timeout_ms && !timed_out) {
-            ESP_LOGW(TAG, "OUT transfer exceeded %u ms timeout",
-                     (unsigned)timeout_ms);
-            timed_out = true;
-        }
-        if (!s_ctx.ready && waited >= timeout_ms) {
+    /* Bound the completion wait. A timed-out transfer retains ownership
+     * of its buffer until its callback arrives; subsequent writes must
+     * collect that completion before reusing the transfer. */
+    s_ctx.out_pending = true;
+    if (xSemaphoreTake(s_ctx.out_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        ESP_LOGW(TAG, "OUT transfer exceeded %u ms; reconnect DL16 if needed",
+                 (unsigned)timeout_ms);
+        if (!s_ctx.ready) {
             /* Device gone and transfer still not complete after the
              * timeout: bail out; the completion callback will give
              * the semaphore later and be drained by the next write. */
             ret = ESP_ERR_INVALID_STATE;
-            goto out;
+        } else {
+            ret = ESP_ERR_TIMEOUT;
         }
+        goto out;
     }
-    if (timed_out) {
-        ret = ESP_ERR_TIMEOUT;
-    } else if (t->status == USB_TRANSFER_STATUS_COMPLETED) {
+    s_ctx.out_pending = false;
+    if (t->status == USB_TRANSFER_STATUS_COMPLETED) {
         ret = ESP_OK;
     } else {
         ESP_LOGW(TAG, "OUT transfer status %d", t->status);

@@ -34,6 +34,73 @@ idf.py build                # produces build/tab5_dl16.bin
 6. Press **Run** for a normal capture, then drag cursor A/B or pan and
    use Fit/-/+ to inspect the waveform.
 
+## Capture cancellation and USB recovery
+
+- Each Run follows the known working wake → drain → optional PWM → configure
+  → trigger sequence, with a one-second overall limit on stale-record drains.
+  Do not insert Stop between wake and trigger: an experimental pre-start
+  Stop was removed after a hardware report of zero-frequency Self-test FAIL.
+  The user confirmed that Self-test passed again after its removal.
+  Previously, continuous stale input could keep a drain running forever and
+  Stop was not checked there. The unbounded wait was reproduced in a host test.
+- Stop is checked during preparation and at 100 ms receive intervals.
+  A Stop queued before the worker starts is preserved. After reaching the
+  requested depth, the engine also sends Stop so trailing device data does
+  not keep the next Run's drain busy.
+- USB OUT completion waits are bounded. A timed-out transfer keeps ownership
+  of its buffer until its completion arrives; another write cannot overwrite
+  or resubmit it while it is still in flight. If USB remains unresponsive,
+  reconnect the DL16 after the displayed error. Cleanup of a disconnected
+  device is deferred if an OUT completion is still pending.
+- Completion notifications received before any data frame are ignored so
+  a delayed completion from the previous capture cannot finalize an empty
+  new capture. A host regression reproduces completion-before-data.
+- The top status bar identifies wake, drain, configuration, receive and
+  final-stop stages. This helps diagnose a Run that cannot progress even
+  when other UI controls still work.
+- The user confirmed successful Self-test followed by normal Run with
+  waveform acquisition on the flashed firmware. Repeated cancellation and
+  unplug/replug recovery remain separate, unverified hardware cases.
+- Host tests cover continuous input, Stop during preparation/receive and
+  while queued, stop-at-depth, stalled OUT writes, late completion, buffer
+  ownership and disconnect during a write. These are simulated transport
+  tests; real-device repeated Run/Stop and unplug/replug recovery still
+  require confirmation.
+
+Run these regressions from the repository root:
+
+```sh
+python3 protocol/test/test_capture_engine.py
+python3 protocol/test/test_usb_write.py
+```
+
+## Threshold control
+
+- The +/- buttons select -5.0 to +5.0 V in 0.1 V steps. The value is sent
+  to the DL16 at the start of the next normal **Run**, not immediately and
+  not retroactively for an existing capture. **Self-test** always uses 1.6 V.
+- LVGL uses `CONFIG_LV_USE_CLIB_SPRINTF=y` so floating-point labels use
+  standard `vsnprintf`. The built-in formatter with `LV_USE_FLOAT=0`
+  displayed `f V` after the first threshold change and also affected duty
+  readouts. Keep the C-library formatter enabled when regenerating config.
+- Host regression covers all 101 displayed threshold values, mixed
+  float/integer measurement formatting, and threshold command encoding.
+  The display failure was reproduced with LVGL's built-in formatter.
+  The corrected formatter passes the host test; physical threshold accuracy
+  and the corrected on-device button operation remain unverified.
+
+Run the formatting regression from the repository root:
+
+```sh
+LVGL=firmware/managed_components/lvgl__lvgl
+cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -DLV_CONF_SKIP -DLV_USE_LOG=0 -DLV_USE_ASSERT_NULL=0 \
+  -DLV_USE_ASSERT_MALLOC=0 -DLV_USE_FLOAT=0 -DLV_USE_STDLIB_SPRINTF=1 \
+  -I"$LVGL" protocol/test/test_ui_printf.c \
+  "$LVGL/src/stdlib/clib/lv_sprintf_clib.c" -o /tmp/tab5-test-ui-printf
+/tmp/tab5-test-ui-printf
+```
+
 ## microSD export
 
 - Insert a microSD card before pressing **Save**.
@@ -82,4 +149,58 @@ cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
   -Ifirmware/main protocol/test/test_spi.c firmware/main/spi_decode.c \
   -o /tmp/tab5-test-spi
 /tmp/tab5-test-spi
+```
+
+## USB Power Delivery decoder (before Phase 8)
+
+- Press **USB PD**, then select the channel capturing the active USB-C CC
+  signal. This decodes USB PD BMC on CC, not USB D+/D- or legacy VBUS FSK.
+  CC1 and CC2 are analyzed individually, not as a differential pair.
+- Capture at **4 MHz or higher; 10 MHz is recommended**. The C API accepts
+  rates from 3 MHz. It expects bit-packed LSB-first samples with at least
+  `ceil(samples / 8)` bytes, as stored by the capture engine.
+- Use a suitable USB-C breakout and an appropriately rated input/front end.
+  Verify the DL16's input voltage ratings and set the threshold for the CC
+  BMC swing; the default 1.6 V may miss it. Do not connect VBUS to an analyzer
+  channel. This is passive offline decoding and does not negotiate power.
+- BMC edge timing is interpreted at nominal 300 kb/s, independent of signal
+  inversion. Packet search requires at least 32 alternating preamble bits
+  followed by an exact four-symbol ordered set. All five SOP variants,
+  Hard Reset and Cable Reset are recognized. It is a tolerant trace decoder,
+  not an electrical-compliance test or arbitrary-bitrate estimator.
+- The first 12 packets are shown with the time of the first SOP/reset edge,
+  message name/type, header, message ID, revision, object count, SOP roles,
+  payload hex and CRC status. Fixed Source Capabilities PDOs additionally
+  show mV/mA. Other PDOs, requests, VDMs and extended message types retain
+  raw data rather than being fully interpreted.
+- Ordinary packets support 0–7 data objects. Extended packets support
+  chunked wire payloads (including padding) and unchunked data up to 260
+  bytes. `payload` includes the two-byte extended header where present.
+  The UI previews the first 32 payload bytes; the C API retains the full
+  payload. Chunks are **not reassembled** and no negotiated-contract state
+  or PD policy/compliance validation is maintained.
+- CRC-32 is checked over the header and payload, separately from the DL16
+  vendor CRC. CRC errors, invalid 4b5b symbols, timing errors, malformed
+  lengths, missing EOP and truncated captures are reported. A recognized
+  packet may have an error: trust its contents only after CRC validation.
+  Traces must include the final bit's trailing edge to complete decoding.
+- The implementation uses the USB PD specification's BMC, 4b5b, ordered
+  set and header formats, without copying another decoder implementation.
+  Reference: [USB PD 3.1 v1.6](https://yaakov.me/USB_PD_R3_1%20V1.6%202022-10.pdf),
+  sections 5 and 6.
+- Synthetic tests cover 120 sample-rate/baud/polarity/SOP combinations,
+  known CRC vectors independently checked with Python `zlib`, both resets,
+  error recovery, 7-object and maximum-length extended payloads, truncation,
+  output limits, partial preambles and deterministic random input.
+  The firmware build passes and the USB PD firmware has been flashed with
+  hash verification. **USB PD UI operation and real CC waveform/reference-
+  analyzer comparison remain unverified.**
+
+Run the USB PD host regression from the repository root:
+
+```sh
+cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+  -Ifirmware/main protocol/test/test_usb_pd.c firmware/main/usb_pd_decode.c \
+  -o /tmp/tab5-test-usb-pd
+/tmp/tab5-test-usb-pd
 ```

@@ -6,6 +6,7 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -22,6 +23,7 @@
 #include "uart_decode.h"
 #include "i2c_decode.h"
 #include "spi_decode.h"
+#include "usb_pd_decode.h"
 
 static const char *TAG = "ui";
 
@@ -720,6 +722,158 @@ static void spi_btn_cb(lv_event_t *event)
     lv_obj_send_event(dropdowns[0], LV_EVENT_VALUE_CHANGED, NULL);
 }
 
+static void append_decode_text(char *text, size_t capacity, size_t *used,
+                               const char *format, ...)
+{
+    if (*used >= capacity - 1u) {
+        return;
+    }
+    va_list args;
+    va_start(args, format);
+    const int written = vsnprintf(text + *used, capacity - *used, format, args);
+    va_end(args);
+    if (written > 0) {
+        *used = (size_t)written >= capacity - *used ?
+                capacity - 1u : *used + (size_t)written;
+    }
+}
+
+static void usb_pd_refresh_cb(lv_event_t *event)
+{
+    lv_obj_t *content = lv_event_get_user_data(event);
+    lv_obj_t *result = lv_obj_get_child(content, 3);
+    const unsigned channel =
+        lv_dropdown_get_selected(lv_obj_get_child(content, 1));
+    enum { PD_PREVIEW_LIMIT = 12 };
+    usb_pd_frame_t *frames = lv_malloc(sizeof(*frames) * (PD_PREVIEW_LIMIT + 1));
+    if (frames == NULL) {
+        lv_label_set_text(result, "Not enough memory for USB PD decoding.");
+        return;
+    }
+    size_t count = 0;
+    uint32_t rate = 0;
+    capture_store_t *store = capture_store_lock();
+    if (store != NULL) {
+        if (store->valid && store->samples != 0) {
+            uint32_t samples = store->samples;
+            rate = store->rate_mhz * 1000000u;
+            if (store->chan_bytes[channel] < (samples + 7u) / 8u) {
+                samples = (uint32_t)(store->chan_bytes[channel] * 8u);
+            }
+            count = usb_pd_decode(store->chan[channel], samples, rate,
+                                  frames, PD_PREVIEW_LIMIT + 1);
+        }
+        capture_store_unlock();
+    }
+    if (rate < USB_PD_MIN_SAMPLE_RATE || count == 0) {
+        lv_label_set_text(result, rate == 0 ? "Capture a waveform first." :
+            rate < USB_PD_MIN_SAMPLE_RATE ?
+            "Capture at 4 MHz or higher (10 MHz recommended)." :
+            "No USB PD packets found. Check CC channel and threshold.");
+        lv_free(frames);
+        return;
+    }
+    const size_t capacity = 10000;
+    char *text = lv_malloc(capacity);
+    if (text == NULL) {
+        lv_label_set_text(result, "Not enough memory for USB PD preview.");
+        lv_free(frames);
+        return;
+    }
+    size_t used = 0;
+    text[0] = '\0';
+    for (size_t i = 0; i < count && i < PD_PREVIEW_LIMIT; ++i) {
+        const usb_pd_frame_t *frame = &frames[i];
+        char time[24];
+        fmt_time(time, sizeof(time), (double)frame->start_sample / rate);
+        append_decode_text(text, capacity, &used, "%s  %s  %s\n", time,
+            usb_pd_ordered_set_name(frame->ordered_set),
+            frame->ordered_set >= USB_PD_HARD_RESET ? "Signalling" :
+            usb_pd_status_name(frame->status));
+        if (!frame->header_valid) {
+            continue;
+        }
+        const unsigned header = frame->header;
+        static const char *const revisions[] = {
+            "1.0", "2.0", "3.x", "reserved",
+        };
+        append_decode_text(text, capacity, &used,
+            "  %s  hdr=%04X type=%u ID=%u PD%s NDO=%u\n",
+            usb_pd_message_name(frame->header), header, header & 31u,
+            (header >> 9u) & 7u, revisions[(header >> 6u) & 3u],
+            (header >> 12u) & 7u);
+        if (frame->ordered_set == USB_PD_SOP) {
+            append_decode_text(text, capacity, &used, "  %s / %s\n",
+                (header & 0x100u) != 0u ? "Source" : "Sink",
+                (header & 0x20u) != 0u ? "DFP" : "UFP");
+        }
+        if ((header & 0x8000u) != 0u && frame->payload_bytes >= 2u) {
+            const unsigned extended = frame->payload[0] |
+                                      ((unsigned)frame->payload[1] << 8u);
+            append_decode_text(text, capacity, &used,
+                "  Extended: size=%u chunked=%u chunk=%u request=%u\n",
+                extended & 0x1ffu, extended >> 15u,
+                (extended >> 11u) & 15u, (extended >> 10u) & 1u);
+        }
+        for (unsigned j = 0; j < frame->payload_bytes && j < 32u; ++j) {
+            append_decode_text(text, capacity, &used, "%s%02X",
+                j == 0u ? "  Raw: " : " ", (unsigned)frame->payload[j]);
+        }
+        if (frame->payload_bytes != 0u) {
+            append_decode_text(text, capacity, &used, "%s\n",
+                frame->payload_bytes > 32u ? " ... (first 32 bytes)" : "");
+        }
+        if (frame->status == USB_PD_OK && (header & 0x801fu) == 1u &&
+                frame->ordered_set == USB_PD_SOP) {
+            for (unsigned j = 0; j + 4u <= frame->payload_bytes; j += 4u) {
+                const uint8_t *data = frame->payload + j;
+                const uint32_t pdo = (uint32_t)data[0] |
+                    ((uint32_t)data[1] << 8u) | ((uint32_t)data[2] << 16u) |
+                    ((uint32_t)data[3] << 24u);
+                if ((pdo >> 30u) == 0u) {
+                    append_decode_text(text, capacity, &used,
+                        "  PDO%u: fixed %u mV / %u mA\n", j / 4u + 1u,
+                        (unsigned)((pdo >> 10u) & 0x3ffu) * 50u,
+                        (unsigned)(pdo & 0x3ffu) * 10u);
+                }
+            }
+        }
+        if (frame->status == USB_PD_BAD_CRC) {
+            append_decode_text(text, capacity, &used,
+                "  CRC got=%08" PRIX32 " expected=%08" PRIX32 "\n",
+                frame->crc_received, frame->crc_expected);
+        }
+    }
+    if (count > PD_PREVIEW_LIMIT) {
+        append_decode_text(text, capacity, &used,
+                           "Showing first %d packets.\n", PD_PREVIEW_LIMIT);
+    }
+    lv_label_set_text(result, text);
+    lv_free(text);
+    lv_free(frames);
+}
+
+static void usb_pd_btn_cb(lv_event_t *event)
+{
+    (void)event;
+    lv_obj_t *dialog = lv_msgbox_create(NULL);
+    lv_obj_set_size(dialog, 800, 620);
+    lv_msgbox_add_title(dialog, "USB Power Delivery (CC / BMC)");
+    lv_msgbox_add_close_button(dialog);
+    lv_obj_t *content = lv_msgbox_get_content(dialog);
+    lv_msgbox_add_text(dialog, "CC channel");
+    lv_obj_t *cc = lv_dropdown_create(content);
+    lv_dropdown_set_options_static(cc, CHANNEL_OPTIONS);
+    lv_dropdown_set_selected(cc, s_sel_ch);
+    lv_msgbox_add_text(dialog,
+        "300 kb/s CC signal, not USB D+/D-. Use >=4 MHz (10 MHz recommended). "
+        "Set a suitable CC threshold and use a rated breakout/input circuit. "
+        "Never connect VBUS to the analyzer. Extended chunks are not reassembled.");
+    lv_msgbox_add_text(dialog, "");
+    lv_obj_add_event_cb(cc, usb_pd_refresh_cb, LV_EVENT_VALUE_CHANGED, content);
+    lv_obj_send_event(cc, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
 static void run_btn_cb(lv_event_t *e)
 {
     (void)e;
@@ -1140,6 +1294,8 @@ void ui_init(lv_display_t *disp)
                         (void *)(intptr_t)1);
     make_label(ctl, "Tap CH / Hold: hide",
                742, 21, &lv_font_montserrat_14, 0x78909C);
+    make_button(ctl, "USB PD", SCREEN_W - 382, 11, 102, 36,
+                usb_pd_btn_cb, NULL);
     make_button(ctl, "UART", SCREEN_W - 270, 11, 78, 36, uart_btn_cb, NULL);
     make_button(ctl, "I2C", SCREEN_W - 182, 11, 78, 36, i2c_btn_cb, NULL);
     make_button(ctl, "SPI", SCREEN_W - 94, 11, 84, 36, spi_btn_cb, NULL);
