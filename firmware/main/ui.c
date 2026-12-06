@@ -432,8 +432,12 @@ static void uart_btn_cb(lv_event_t *event)
     if (store != NULL) {
         if (store->valid && store->samples != 0) {
             rate = store->rate_mhz * 1000000u;
-            baud = uart_estimate_baud(store->chan[channel], store->samples, rate);
-            count = uart_decode(store->chan[channel], store->samples, rate,
+            uint32_t samples = store->samples;
+            if (store->chan_bytes[channel] < (samples + 7u) / 8u) {
+                samples = (uint32_t)(store->chan_bytes[channel] * 8u);
+            }
+            baud = uart_estimate_baud(store->chan[channel], samples, rate);
+            count = uart_decode(store->chan[channel], samples, rate,
                                 baud, frames, PREVIEW_LIMIT + 1);
         }
         capture_store_unlock();
@@ -503,8 +507,15 @@ static void i2c_refresh_cb(lv_event_t *event)
     if (store != NULL) {
         if (store->valid && store->samples != 0) {
             rate = store->rate_mhz * 1000000u;
+            uint32_t samples = store->samples;
+            const int channels[] = {sda, scl};
+            for (size_t i = 0; i < 2; ++i) {
+                if (store->chan_bytes[channels[i]] < (samples + 7u) / 8u) {
+                    samples = (uint32_t)(store->chan_bytes[channels[i]] * 8u);
+                }
+            }
             count = i2c_trace_decode(store->chan[sda], store->chan[scl],
-                                     store->samples, events, I2C_PREVIEW_LIMIT + 1);
+                                     samples, events, I2C_PREVIEW_LIMIT + 1);
         }
         capture_store_unlock();
     }
