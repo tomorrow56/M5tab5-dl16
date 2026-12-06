@@ -34,6 +34,9 @@ typedef struct {
     size_t chan_bytes[ATK_CHANNELS];
     uint32_t rate_mhz;       /* sample rate of the capture */
     uint32_t depth_request;  /* samples per channel that were asked for */
+    double threshold_v;      /* threshold voltage used for the capture */
+    bool selftest;           /* capture came from the PWM self-test */
+    int64_t captured_uptime_ms; /* esp_timer time at publish, ms */
     uint32_t samples;        /* usable samples per channel on the common
                                 time axis: min over channels of
                                 chan_bytes*8, capped at depth_request */
@@ -70,7 +73,8 @@ void capture_store_unlock(void);
  * published capture is freed.
  */
 void capture_store_publish(atk_capture_t *cap, uint32_t rate_mhz,
-                           uint32_t depth);
+                           uint32_t depth, double threshold_v,
+                           bool selftest);
 
 /* Discard the current capture (frees the buffers). */
 void capture_store_clear(void);

@@ -281,6 +281,15 @@ static void handle_dev_gone(usb_device_handle_t dev_hdl)
     s_ctx.dev = NULL;
 }
 
+static void dl16_client_events_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        ESP_ERROR_CHECK(usb_host_client_handle_events(s_ctx.client,
+                                                      portMAX_DELAY));
+    }
+}
+
 static void dl16_client_task(void *arg)
 {
     dl16_evt_t evt;
@@ -344,6 +353,11 @@ esp_err_t dl16_usb_init(void)
         return err;
     }
 
+    if (xTaskCreate(dl16_client_events_task, "dl16_events",
+                    DL16_CLIENT_TASK_STACK, NULL,
+                    DL16_CLIENT_TASK_PRIO, NULL) != pdTRUE) {
+        return ESP_ERR_NO_MEM;
+    }
     if (xTaskCreate(dl16_client_task, "dl16_client",
                     DL16_CLIENT_TASK_STACK, NULL,
                     DL16_CLIENT_TASK_PRIO, NULL) != pdTRUE) {

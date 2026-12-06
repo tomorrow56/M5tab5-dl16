@@ -266,7 +266,8 @@ static void run_capture(const capture_request_t *req_in)
              (int)rx->cap.complete, (int)rx->cap.error);
 
     /* 5. Publish whatever was received (possibly partial). */
-    capture_store_publish(&rx->cap, req.rate_mhz, req.depth);
+    capture_store_publish(&rx->cap, req.rate_mhz, req.depth,
+                          req.threshold_v, req.selftest);
 
     if (read_error) {
         set_state(CAP_STATE_ERROR, "Read error during capture");

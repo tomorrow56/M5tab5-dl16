@@ -17,6 +17,7 @@
 
 #include "atk_proto.h"
 #include "capture_engine.h"
+#include "capture_storage.h"
 #include "capture_store.h"
 
 static const char *TAG = "ui";
@@ -66,12 +67,15 @@ static lv_obj_t *s_status_label;
 static lv_obj_t *s_run_btn;
 static lv_obj_t *s_run_btn_label;
 static lv_obj_t *s_selftest_btn;
+static lv_obj_t *s_save_btn;
+static lv_obj_t *s_save_btn_label;
 static lv_obj_t *s_rate_dd;
 static lv_obj_t *s_depth_dd;
 static lv_obj_t *s_thr_label;
 static lv_obj_t *s_cursor_label;
 static lv_obj_t *s_meas_label;
 static lv_obj_t *s_view_label;
+static lv_obj_t *s_save_label;
 static lv_obj_t *s_hint_label;
 static lv_obj_t *s_scroll_win;
 static lv_obj_t *s_ch_label[ATK_CHANNELS];
@@ -96,7 +100,11 @@ static bool s_pan_dirty;
 
 /* Poll-timer caches (avoid redundant LVGL updates). */
 static char s_last_status[192];
+static char s_last_save_status[192];
 static bool s_last_running;
+static bool s_last_save_busy;
+static bool s_last_save_enabled;
+static bool s_last_selftest_disabled;
 
 /* ---------------- Formatting helpers ---------------------------- */
 
@@ -437,6 +445,12 @@ static void selftest_btn_cb(lv_event_t *e)
     (void)capture_engine_start(&req);
 }
 
+static void save_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    (void)capture_storage_request_save();
+}
+
 static void thr_btn_cb(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
@@ -618,6 +632,8 @@ static void poll_cb(lv_timer_t *t)
     bool conn = capture_engine_connected();
     capture_state_t state = capture_engine_state();
     bool running = state == CAP_STATE_RUNNING;
+    bool save_busy = capture_storage_busy();
+    store_info_t info = store_info();
 
     char status[192];
     if (!conn) {
@@ -635,17 +651,48 @@ static void poll_cb(lv_timer_t *t)
     if (running != s_last_running) {
         s_last_running = running;
         lv_label_set_text(s_run_btn_label, running ? "Stop" : "Run");
-        if (running) {
+    }
+    if (save_busy != s_last_save_busy) {
+        s_last_save_busy = save_busy;
+        lv_label_set_text(s_save_btn_label,
+                          save_busy ? "Saving..." : "Save");
+        if (save_busy) {
+            lv_obj_add_state(s_run_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_remove_state(s_run_btn, LV_STATE_DISABLED);
+        }
+    }
+    bool selftest_disabled = running || save_busy;
+    if (selftest_disabled != s_last_selftest_disabled) {
+        s_last_selftest_disabled = selftest_disabled;
+        if (selftest_disabled) {
             lv_obj_add_state(s_selftest_btn, LV_STATE_DISABLED);
         } else {
             lv_obj_remove_state(s_selftest_btn, LV_STATE_DISABLED);
         }
     }
+    bool save_enabled = !running && !save_busy && info.valid;
+    if (save_enabled != s_last_save_enabled) {
+        s_last_save_enabled = save_enabled;
+        if (save_enabled) {
+            lv_obj_remove_state(s_save_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_add_state(s_save_btn, LV_STATE_DISABLED);
+        }
+    }
+
+    char save_status[192];
+    capture_storage_status(save_status, sizeof(save_status));
+    if (strcmp(save_status, s_last_save_status) != 0) {
+        strncpy(s_last_save_status, save_status,
+                sizeof(s_last_save_status) - 1);
+        s_last_save_status[sizeof(s_last_save_status) - 1] = '\0';
+        lv_label_set_text(s_save_label, save_status);
+    }
 
     uint32_t gen = capture_store_generation();
     if (gen != s_seen_generation) {
         s_seen_generation = gen;
-        store_info_t info = store_info();
         if (info.valid) {
             s_spp = (double)info.samples / CANVAS_W;
             if (s_spp < 0.02) {
@@ -734,17 +781,23 @@ void ui_init(lv_display_t *disp)
     lv_obj_set_scrollable(scr, false);
     lv_obj_set_scrollbar_mode(scr, LV_SCROLLBAR_MODE_OFF);
 
-    /* Top bar: title + status + Run/Self-test. */
+    /* Top bar: title + status + Run/Self-test/Save. */
     lv_obj_t *top = make_bar(scr, 0, TOP_H, 0x141A21);
     make_label(top, "DL16", 10, 12, &lv_font_montserrat_20, 0xFFFFFF);
     s_status_label =
         make_label(top, "Starting...", 90, 15, &lv_font_montserrat_16,
                    0xB0BEC5);
-    s_run_btn = make_button(top, "Run", SCREEN_W - 290, 6, 120, 36,
+    lv_obj_set_width(s_status_label, 740);
+    lv_label_set_long_mode(s_status_label, LV_LABEL_LONG_CLIP);
+    s_run_btn = make_button(top, "Run", SCREEN_W - 430, 6, 110, 36,
                             run_btn_cb, NULL);
     s_run_btn_label = lv_obj_get_child(s_run_btn, 0);
-    s_selftest_btn = make_button(top, "Self-test", SCREEN_W - 160, 6,
-                                 150, 36, selftest_btn_cb, NULL);
+    s_selftest_btn = make_button(top, "Self-test", SCREEN_W - 310, 6,
+                                 140, 36, selftest_btn_cb, NULL);
+    s_save_btn = make_button(top, "Save", SCREEN_W - 160, 6, 150, 36,
+                             save_btn_cb, NULL);
+    s_save_btn_label = lv_obj_get_child(s_save_btn, 0);
+    lv_obj_add_state(s_save_btn, LV_STATE_DISABLED);
 
     /* Controls bar: rate / depth / threshold selectors. */
     lv_obj_t *ctl = make_bar(scr, CTL_Y, CTL_H, 0x10151B);
@@ -844,6 +897,10 @@ void ui_init(lv_display_t *disp)
                               &lv_font_montserrat_16, 0xB0BEC5);
     s_meas_label = make_label(scr, "Meas: --", 10, INFO_Y + 30,
                               &lv_font_montserrat_16, 0xFFFFFF);
+    s_save_label = make_label(scr, "Save: ready", 700, INFO_Y + 30,
+                              &lv_font_montserrat_16, 0xB0BEC5);
+    lv_obj_set_width(s_save_label, 290);
+    lv_label_set_long_mode(s_save_label, LV_LABEL_LONG_CLIP);
     make_button(scr, "Fit", 1010, INFO_Y + 4, 80, 44, fit_btn_cb, NULL);
     make_button(scr, "-", 1100, INFO_Y + 4, 56, 44, zoom_btn_cb,
                 (void *)(intptr_t)-1);

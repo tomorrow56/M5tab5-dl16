@@ -10,6 +10,7 @@
 #include "freertos/semphr.h"
 
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 
 /* Edge positions kept for the median-period estimate. More edges
  * than this are still counted, just not stored. */
@@ -53,7 +54,8 @@ void capture_store_unlock(void)
 }
 
 void capture_store_publish(atk_capture_t *cap, uint32_t rate_mhz,
-                           uint32_t depth)
+                           uint32_t depth, double threshold_v,
+                           bool selftest)
 {
     if (cap == NULL || s_mutex == NULL) {
         return;
@@ -81,6 +83,9 @@ void capture_store_publish(atk_capture_t *cap, uint32_t rate_mhz,
     }
     s_store.rate_mhz = rate_mhz;
     s_store.depth_request = depth;
+    s_store.threshold_v = threshold_v;
+    s_store.selftest = selftest;
+    s_store.captured_uptime_ms = esp_timer_get_time() / 1000;
     s_store.samples = min_samples;
     s_store.complete = cap->complete;
     s_store.valid = true;
