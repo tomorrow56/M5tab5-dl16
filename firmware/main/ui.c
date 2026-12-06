@@ -19,6 +19,7 @@
 #include "capture_engine.h"
 #include "capture_storage.h"
 #include "capture_store.h"
+#include "uart_decode.h"
 
 static const char *TAG = "ui";
 
@@ -416,6 +417,67 @@ static void redraw_all(void)
 }
 
 /* ---------------- Control events -------------------------------- */
+
+static void uart_btn_cb(lv_event_t *event)
+{
+    (void)event;
+    enum { PREVIEW_LIMIT = 48 };
+    uart_frame_t frames[PREVIEW_LIMIT + 1];
+    size_t count = 0;
+    uint32_t baud = 0;
+    uint32_t rate = 0;
+    const int channel = s_sel_ch;
+    capture_store_t *store = capture_store_lock();
+    if (store != NULL) {
+        if (store->valid && store->samples != 0) {
+            rate = store->rate_mhz * 1000000u;
+            baud = uart_estimate_baud(store->chan[channel], store->samples, rate);
+            count = uart_decode(store->chan[channel], store->samples, rate,
+                                baud, frames, PREVIEW_LIMIT + 1);
+        }
+        capture_store_unlock();
+    }
+
+    lv_obj_t *dialog = lv_msgbox_create(NULL);
+    lv_obj_set_width(dialog, 600);
+    lv_obj_set_height(dialog, 510);
+    char title[64];
+    snprintf(title, sizeof(title), "UART CH%d · 8N1", channel);
+    lv_msgbox_add_title(dialog, title);
+    lv_msgbox_add_close_button(dialog);
+    if (rate == 0) {
+        lv_msgbox_add_text(dialog, "Capture a waveform first.");
+        return;
+    }
+    if (baud == 0) {
+        lv_msgbox_add_text(dialog, "Baud rate could not be estimated.");
+        return;
+    }
+
+    const size_t text_capacity = 3200;
+    char *text = lv_malloc(text_capacity);
+    if (text == NULL) {
+        lv_msgbox_add_text(dialog, "Not enough memory to display UART frames.");
+        return;
+    }
+    size_t used = (size_t)snprintf(text, text_capacity,
+                                  "Estimated baud: %" PRIu32 "\nTime from capture start    Hex    ASCII\n",
+                                  baud);
+    for (size_t i = 0; i < count && i < PREVIEW_LIMIT; ++i) {
+        char time[24];
+        fmt_time(time, sizeof(time), (double)frames[i].start_sample / rate);
+        unsigned byte = frames[i].value;
+        used += (size_t)snprintf(text + used, text_capacity - used,
+                                 "%s    %02X    %c%s\n", time, byte,
+                                 byte >= 0x20 && byte <= 0x7e ? (int)byte : '.',
+                                 frames[i].framing_error ? "    (framing error)" : "");
+    }
+    if (count > PREVIEW_LIMIT) {
+        snprintf(text + used, text_capacity - used, "Showing first %d frames.", PREVIEW_LIMIT);
+    }
+    lv_msgbox_add_text(dialog, text);
+    lv_free(text);
+}
 
 static void run_btn_cb(lv_event_t *e)
 {
@@ -837,6 +899,7 @@ void ui_init(lv_display_t *disp)
                         (void *)(intptr_t)1);
     make_label(ctl, "Tap a CH label: measure    Long-press: show/hide",
                742, 21, &lv_font_montserrat_14, 0x78909C);
+    make_button(ctl, "UART", SCREEN_W - 120, 11, 110, 36, uart_btn_cb, NULL);
 
     /* Channel labels (gutter). */
     for (int i = 0; i < ATK_CHANNELS; i++) {
