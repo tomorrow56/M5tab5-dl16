@@ -20,6 +20,7 @@
 #include "capture_storage.h"
 #include "capture_store.h"
 #include "uart_decode.h"
+#include "i2c_decode.h"
 
 static const char *TAG = "ui";
 
@@ -479,6 +480,108 @@ static void uart_btn_cb(lv_event_t *event)
     lv_free(text);
 }
 
+static const char *const CHANNEL_OPTIONS =
+    "CH0\nCH1\nCH2\nCH3\nCH4\nCH5\nCH6\nCH7\n"
+    "CH8\nCH9\nCH10\nCH11\nCH12\nCH13\nCH14\nCH15";
+
+static void i2c_refresh_cb(lv_event_t *event)
+{
+    lv_obj_t *content = lv_event_get_user_data(event);
+    int sda = lv_dropdown_get_selected(lv_obj_get_child(content, 1));
+    int scl = lv_dropdown_get_selected(lv_obj_get_child(content, 3));
+    lv_obj_t *result = lv_obj_get_child(content, 4);
+    if (sda == scl) {
+        lv_label_set_text(result, "Select different SDA and SCL channels.");
+        return;
+    }
+
+    enum { I2C_PREVIEW_LIMIT = 48 };
+    i2c_trace_event_t events[I2C_PREVIEW_LIMIT + 1];
+    size_t count = 0;
+    uint32_t rate = 0;
+    capture_store_t *store = capture_store_lock();
+    if (store != NULL) {
+        if (store->valid && store->samples != 0) {
+            rate = store->rate_mhz * 1000000u;
+            count = i2c_trace_decode(store->chan[sda], store->chan[scl],
+                                     store->samples, events, I2C_PREVIEW_LIMIT + 1);
+        }
+        capture_store_unlock();
+    }
+    if (count == 0) {
+        lv_label_set_text(result, rate == 0 ? "Capture a waveform first." :
+                                               "No I2C START detected.");
+        return;
+    }
+
+    const size_t capacity = 3600;
+    char *text = lv_malloc(capacity);
+    if (text == NULL) {
+        lv_label_set_text(result, "Not enough memory to display I2C events.");
+        return;
+    }
+    size_t used = (size_t)snprintf(text, capacity, "Time from capture start\n");
+    for (size_t i = 0; i < count && i < I2C_PREVIEW_LIMIT; ++i) {
+        const i2c_trace_event_t *entry = &events[i];
+        const char *ack = entry->ack ? "ACK" : "NACK";
+        char time[24];
+        char detail[40];
+        fmt_time(time, sizeof(time), (double)entry->sample / rate);
+        switch (entry->kind) {
+        case I2C_TRACE_START:
+            snprintf(detail, sizeof(detail), "START");
+            break;
+        case I2C_TRACE_RESTART:
+            snprintf(detail, sizeof(detail), "Repeated START");
+            break;
+        case I2C_TRACE_STOP:
+            snprintf(detail, sizeof(detail), "STOP");
+            break;
+        case I2C_TRACE_ADDRESS:
+            if ((entry->value & 0xf8u) == 0xf0u) {
+                snprintf(detail, sizeof(detail), "10-bit header %02X %s",
+                         (unsigned)entry->value, ack);
+            } else {
+                snprintf(detail, sizeof(detail), "Address %02X %s %s",
+                         (unsigned)(entry->value >> 1), entry->value & 1 ? "R" : "W", ack);
+            }
+            break;
+        case I2C_TRACE_DATA:
+            snprintf(detail, sizeof(detail), "Data %02X %s", (unsigned)entry->value, ack);
+            break;
+        }
+        used += (size_t)snprintf(text + used, capacity - used, "%s    %s\n", time, detail);
+    }
+    if (count > I2C_PREVIEW_LIMIT) {
+        snprintf(text + used, capacity - used, "Showing first %d events.", I2C_PREVIEW_LIMIT);
+    }
+    lv_label_set_text(result, text);
+    lv_free(text);
+}
+
+static void i2c_btn_cb(lv_event_t *event)
+{
+    (void)event;
+    lv_obj_t *dialog = lv_msgbox_create(NULL);
+    lv_obj_set_size(dialog, 640, 560);
+    lv_msgbox_add_title(dialog, "I2C Decoder");
+    lv_msgbox_add_close_button(dialog);
+    lv_obj_t *content = lv_msgbox_get_content(dialog);
+
+    lv_msgbox_add_text(dialog, "SDA");
+    lv_obj_t *sda = lv_dropdown_create(content);
+    lv_dropdown_set_options_static(sda, CHANNEL_OPTIONS);
+    lv_dropdown_set_selected(sda, s_sel_ch);
+    lv_msgbox_add_text(dialog, "SCL");
+    lv_obj_t *scl = lv_dropdown_create(content);
+    lv_dropdown_set_options_static(scl, CHANNEL_OPTIONS);
+    lv_dropdown_set_selected(scl, (s_sel_ch + 1) % ATK_CHANNELS);
+    lv_msgbox_add_text(dialog, "");
+    lv_obj_add_event_cb(sda, i2c_refresh_cb, LV_EVENT_VALUE_CHANGED, content);
+    lv_obj_add_event_cb(scl, i2c_refresh_cb, LV_EVENT_VALUE_CHANGED, content);
+    lv_obj_send_event(sda, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
 static void run_btn_cb(lv_event_t *e)
 {
     (void)e;
@@ -897,9 +1000,10 @@ void ui_init(lv_display_t *disp)
                         (void *)(intptr_t)1);
     lv_obj_add_event_cb(plus, thr_btn_cb, LV_EVENT_LONG_PRESSED_REPEAT,
                         (void *)(intptr_t)1);
-    make_label(ctl, "Tap a CH label: measure    Long-press: show/hide",
+    make_label(ctl, "Tap CH to measure · Hold to hide",
                742, 21, &lv_font_montserrat_14, 0x78909C);
-    make_button(ctl, "UART", SCREEN_W - 120, 11, 110, 36, uart_btn_cb, NULL);
+    make_button(ctl, "UART", SCREEN_W - 202, 11, 88, 36, uart_btn_cb, NULL);
+    make_button(ctl, "I2C", SCREEN_W - 104, 11, 94, 36, i2c_btn_cb, NULL);
 
     /* Channel labels (gutter). */
     for (int i = 0; i < ATK_CHANNELS; i++) {
